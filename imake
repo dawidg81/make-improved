@@ -1,0 +1,149 @@
+#!/bin/bash
+
+# === CONFIGURATION ===
+BUILD_DIR="build"
+OUTPUT="out"
+NOTES_DIR="notes"
+
+mkdir -p "$BUILD_DIR"
+mkdir -p "$NOTES_DIR"
+
+# --- Languages to support ---
+LANGS=(".c" ".cpp")  # add more extensions in future
+
+# --- Compiler parameters per language ---
+lang_param() {
+    local ext="$1"
+    case "$ext" in
+        ".c")
+            COMPILER="gcc"
+            FLAGS=""
+            LIBS=""
+            LANG_NAME="C"
+            HEADER_EXTS=(".h")
+            ;;
+        ".cpp")
+            COMPILER="g++"
+            FLAGS=""
+            LIBS=""
+            LANG_NAME="C++"
+            HEADER_EXTS=(".h")
+            ;;
+        *)
+            echo "Unknown language extension: $ext"
+            exit 1
+            ;;
+    esac
+}
+
+# === MAIN ===
+TOTAL_FILES=0
+declare -A FILE_LIST
+
+# Collect files by language
+for ext in "${LANGS[@]}"; do
+    lang_param "$ext"
+
+    FILES=$(find . -type f -name "*$ext")
+    COUNT=$(echo "$FILES" | grep -c .)  # count non-empty lines
+
+    if [ "$COUNT" -eq 0 ]; then
+        echo "No $LANG_NAME files found, skipping."
+        FILE_LIST["$ext"]=""
+    else
+        echo "Found $COUNT $LANG_NAME file(s)."
+        FILE_LIST["$ext"]="$FILES"
+        TOTAL_FILES=$((TOTAL_FILES + COUNT))
+    fi
+done
+
+if [ "$TOTAL_FILES" -eq 0 ]; then
+    echo "Nothing to compile."
+    exit 0
+fi
+
+# Temporary log
+TEMP_LOG=$(mktemp)
+ERRORS=0
+WARNINGS=0
+COUNT=0
+
+# Compile per language
+for ext in "${LANGS[@]}"; do
+    FILES=${FILE_LIST[$ext]}
+    [ -z "$FILES" ] && continue
+
+    lang_param "$ext"  # load compiler parameters and HEADER_EXTS
+
+    for file in $FILES; do
+        obj="$BUILD_DIR/${file#./}"
+        obj="${obj%$ext}.o"
+        mkdir -p "$(dirname "$obj")"
+
+        # --- Dependency check (file + headers) ---
+        deps="$file"
+        for header_ext in "${HEADER_EXTS[@]}"; do
+            headers=$(grep -h -o '#include *["<][^">]*' "$file" 2>/dev/null | \
+                      sed -E 's/#include *["<]//' | sed -E 's/[">]$//' | \
+                      while read h; do
+                          if [ -f "$h$header_ext" ]; then echo "$h$header_ext"; fi
+                      done)
+            deps="$deps $headers"
+        done
+
+        recompile=0
+        if [ ! -f "$obj" ]; then
+            recompile=1
+        else
+            for dep in $deps; do
+                if [ "$dep" -nt "$obj" ]; then
+                    recompile=1
+                    break
+                fi
+            done
+        fi
+
+        # --- Compile ---
+        if [ $recompile -eq 1 ]; then
+            $COMPILER -c "$file" $FLAGS -o "$obj" >> "$TEMP_LOG" 2>&1
+            status=$?
+            [ $status -ne 0 ] && ERRORS=$((ERRORS+1))
+            WARNINGS=$((WARNINGS + $(grep -c "warning:" "$TEMP_LOG")))
+        fi
+
+        COUNT=$((COUNT + 1))
+        PERCENT=$((COUNT * 100 / TOTAL_FILES))
+        echo "$PERCENT% $COUNT/$TOTAL_FILES $file"
+    done
+done
+
+# --- Link all objects ---
+OBJS=$(find "$BUILD_DIR" -type f -name "*.o")
+$COMPILER $OBJS -o "$OUTPUT" $LIBS >> "$TEMP_LOG" 2>&1
+[ $? -ne 0 ] && ERRORS=$((ERRORS+1))
+WARNINGS=$((WARNINGS + $(grep -c "warning:" "$TEMP_LOG")))
+
+echo "Linking completed."
+
+# --- Summary ---
+summary=""
+if [ $ERRORS -gt 0 ] && [ $WARNINGS -gt 0 ]; then
+    summary="$ERRORS errors and $WARNINGS warnings"
+elif [ $ERRORS -gt 0 ]; then
+    summary="$ERRORS errors"
+elif [ $WARNINGS -gt 0 ]; then
+    summary="$WARNINGS warnings"
+else
+    summary="No errors or warnings"
+fi
+
+# Save log only if there were errors/warnings
+if [ "$ERRORS" -gt 0 ] || [ "$WARNINGS" -gt 0 ]; then
+    TIMESTAMP=$(date +"%Y-%m-%d-%H-%M-%S")
+    LOG_FILE="$NOTES_DIR/$TIMESTAMP.txt"
+    mv "$TEMP_LOG" "$LOG_FILE"
+    echo "$summary. Details saved in $LOG_FILE"
+else
+    rm "$TEMP_LOG"
+    echo "$summary."
+fi
